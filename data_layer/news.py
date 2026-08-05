@@ -1,3 +1,4 @@
+import os
 from newsapi import NewsApiClient
 from pydantic import BaseModel, Field
 from typing import List, Optional
@@ -34,7 +35,7 @@ class NewsOutput(BaseModel):
 
 class News:
     def __init__(self):
-        self.newsapi = NewsApiClient(api_key='81c374ed5f744c29afe2db18b3efc5c0')
+        self.newsapi = NewsApiClient(api_key=os.getenv('NEWS_API_KEY'))
 
     def get_sources(self):
         sources = self.newsapi.get_sources()

@@ -147,7 +147,7 @@ def agent(prompt, max_turns=10):
     return "\n".join(block.text for block in response.content if block.type == "text")
 
 
-if __name__ == "__main__"
+if __name__ == "__main__":
     query = (
         "For Apple (AAPL): use yfinance to get the current price and analyst price targets, "
         "use sec to fetch its most recent 10-K and 10-Q filing metadata, and use news to find "
