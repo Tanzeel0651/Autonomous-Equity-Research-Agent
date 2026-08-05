@@ -1,0 +1,5 @@
+anthropic
+pydantic
+requests
+yfinance
+newsapi-python
