@@ -1,3 +1,4 @@
+import os
 import requests
 from functools import wraps
 import time
@@ -37,12 +38,22 @@ class SECClientOutput(BaseModel):
 
 
 class SECClient:
-    USER_AGENT = "admin@admin.com"
+    # SEC EDGAR requires a descriptive User-Agent with real contact info on every
+    # request (https://www.sec.gov/os/webmaster-faq#developers). Set SEC_USER_AGENT
+    # in your environment to "Your Name your-email@example.com".
+    # SEC blocks requests whose User-Agent has no contact email, so the default
+    # includes one; override SEC_USER_AGENT with your own name + email.
+    USER_AGENT = os.environ.get(
+        "SEC_USER_AGENT", "Autonomous Equity Research Agent contact@example.com"
+    )
     SAVE_PATH = "data/"
+
+    TICKERS_URL = "https://www.sec.gov/files/company_tickers.json"
 
     def __init__(self, user_agent=None, save_path=None):
         self.user_agent = user_agent or self.USER_AGENT
         self.save_path = save_path or self.SAVE_PATH
+        self._ticker_map = None  # cached ticker -> CIK map
 
     @rate_limiter(max_requests_per_second=10)
     def requester(self, url, headers=None, params=None, data=None, method="GET", to_json=True):
@@ -57,27 +68,28 @@ class SECClient:
             print(f"Error fetching data from {url}: {e}")
             return None
 
-    def fetch_cik(self, ticker):
-        cik = None
-        url = f'https://efts.sec.gov/LATEST/search-index?keysTyped={ticker}'
-        try:
-            data = self.requester(url)
+    def _load_ticker_map(self):
+        """Fetch and cache SEC's official ticker -> CIK mapping."""
+        if self._ticker_map is None:
+            data = self.requester(self.TICKERS_URL)
             if data is None:
-                return cik
-        except requests.RequestException as e:
-            print(f"Error fetching CIK for {ticker}: {e}")
-            return cik
+                return None
+            # company_tickers.json is keyed by index: {"0": {"cik_str", "ticker", "title"}, ...}
+            self._ticker_map = {
+                entry["ticker"].upper(): entry["cik_str"]
+                for entry in data.values()
+            }
+        return self._ticker_map
 
-        hits = data.get("hits", {}).get("hits", [])
-        if not hits:
+    def fetch_cik(self, ticker):
+        mapping = self._load_ticker_map()
+        if mapping is None:
+            return None
+        cik = mapping.get(ticker.upper())
+        if cik is None:
             print(f"No CIK found for {ticker}")
-            return cik
-        for hit in hits:
-            if hit['_source']["tickers"] == ticker:
-                cik = hit.get("_id")
-                return cik.zfill(10)
-        print(f"No matching CIK found for {ticker}")
-        return cik
+            return None
+        return str(cik).zfill(10)
 
     def get_submissions(self, cik: str, form_type: list, max_docs: int):
         url = f'https://data.sec.gov/submissions/CIK{cik}.json'

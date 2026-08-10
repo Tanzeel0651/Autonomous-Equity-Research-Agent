@@ -1,13 +1,15 @@
 # Autonomous Equity Research Agent
 
 An LLM agent that researches a stock the way a junior analyst would: given a
-ticker, it decides for itself which data it needs, pulls it from live
-sources (SEC filings, market data, news), and synthesizes findings into an
-answer — via a real tool-calling loop, not a fixed pipeline.
+ticker, it plans what data it needs, pulls it from live sources (SEC filings,
+market data, news), synthesizes findings into an answer, and fact-checks its
+own answer against the data before returning it.
 
 This project exists to build hands-on experience with **agent orchestration**
-(planning, tool-calling, multi-turn loops) specifically — as opposed to
-single-shot RAG or classification pipelines.
+(planning, tool execution, reflection/verification loops) specifically — as
+opposed to single-shot RAG or classification pipelines. The orchestration loop
+is Python-owned: the code decides the plan, drives each tool call, and runs the
+verification pass — the model fills in the reasoning, not the control flow.
 
 ## How it works
 
@@ -17,26 +19,41 @@ data_layer/
 ├── y_finance.py    Yahoo Finance: price, analyst targets, history, financials
 └── news.py         NewsAPI: recent articles for a search term
 
-llm_interface.py    Wraps the three data sources as Claude tool-use tools and
-                     runs the agent loop: the model is given a research prompt,
-                     decides which tool(s) to call, receives the results back
-                     in-context, and keeps calling tools across turns until it
-                     has enough information to answer — up to `max_turns`.
+llm_interface.py    Orchestrates a 4-stage research loop over those data sources.
 ```
 
-Each data source follows the same shape: a Pydantic `Input` model, a Pydantic
-`Output` model, and a `.run(input) -> output` method. `llm_interface.py`
-turns each one into a Claude tool definition (via
-`input_model.model_json_schema()`) and dispatches `tool_use` blocks back to
-the right client automatically — adding a fourth data source means adding one
-entry to the `TOOLS` list, nothing else changes.
+Each data source follows the same shape — a Pydantic `Input` model, a Pydantic
+`Output` model, and a `.run(input) -> output` method — so `llm_interface.py`
+can turn each one into a tool schema automatically (via
+`input_model.model_json_schema()`). Adding a fourth data source means adding one
+entry to the `TOOLS` list; nothing else changes.
+
+The loop `research(query)` runs four explicit stages:
+
+1. **Plan** — an LLM call returns a structured checklist (`ResearchPlan`, a list
+   of `{item, tool, tool_input}` steps). The checklist is a plain Python data
+   structure the code owns, not free text buried in the model's reply.
+2. **Execute** — Python iterates the checklist itself, validates each step's args
+   against the tool's Pydantic schema, calls the tool, and records `status` +
+   `result` per item. Tool failures are captured (not crashes) so the loop
+   continues.
+3. **Synthesize** — an LLM call writes the answer using **only** the collected
+   evidence, with instructions not to invent numbers.
+4. **Verify** — a separate LLM call (`Verification`) fact-checks every claim in
+   the draft against the evidence. If anything is unsupported, its feedback is
+   fed back into another synthesis pass (up to `max_revisions`).
+
+Every stage prints a readable trace — the plan, each tool call and a preview of
+its result, the model's reasoning, and the verification verdict — so you can
+watch the loop work rather than just seeing the final answer. The full trace is
+also saved to [`docs/sample_run.md`](docs/sample_run.md) on each run.
 
 ### Example run
 
 ```python
-from llm_interface import agent
+from llm_interface import research
 
-answer = agent(
+answer = research(
     "For Apple (AAPL): use yfinance to get the current price and analyst "
     "price targets, use sec to fetch its most recent 10-K and 10-Q filing "
     "metadata, and use news to find recent articles about Apple. Then "
@@ -46,10 +63,8 @@ answer = agent(
 print(answer)
 ```
 
-`agent()` prints a readable trace of each turn as it runs — the model's
-reasoning, which tool it calls and with what arguments, and a preview of each
-tool's result — so you can watch the loop reason through the request rather
-than just seeing the final answer.
+See [`docs/sample_run.md`](docs/sample_run.md) for a full captured run of this
+query — plan, tool calls, synthesis, and verification.
 
 ## Setup
 
@@ -57,21 +72,17 @@ than just seeing the final answer.
 git clone https://github.com/Tanzeel0651/Autonomous-Equity-Research-Agent.git
 cd Autonomous-Equity-Research-Agent
 pip install -r requirements.txt
+cp .env.example .env   # then fill in your keys
 ```
 
-Set your API keys as environment variables rather than hardcoding them:
-```bash
-export ANTHROPIC_API_KEY=your_key_here
-```
-> **Note:** `data_layer/news.py` currently has a NewsAPI key hardcoded in
-> source. If you're working from this repo, rotate that key on NewsAPI's
-> dashboard and switch it to reading from an environment variable
-> (`os.environ["NEWSAPI_KEY"]`) before using it further.
+`.env` (loaded automatically via `python-dotenv`) holds three values — see
+[`.env.example`](.env.example):
 
-SEC EDGAR requires a descriptive `User-Agent` header on every request
-(their [access policy](https://www.sec.gov/os/webmaster-faq#developers)) —
-update `SECClient.USER_AGENT` in `data_layer/sec_client.py` to your own
-name/contact info rather than the placeholder.
+| Variable | Used by | Notes |
+|---|---|---|
+| `ANTHROPIC_API_KEY` | the `anthropic` SDK | read automatically |
+| `NEWS_API_KEY` | `data_layer/news.py` | from [newsapi.org](https://newsapi.org/account) |
+| `SEC_USER_AGENT` | `data_layer/sec_client.py` | SEC EDGAR [requires](https://www.sec.gov/os/webmaster-faq#developers) a descriptive `User-Agent` with real contact info, e.g. `"Your Name your-email@example.com"` |
 
 ## Run it
 
@@ -81,27 +92,14 @@ python llm_interface.py
 
 ## Roadmap
 
-The tool-calling loop above is the foundation; the parts that make this a
-genuinely *agentic* system (rather than "an LLM with function calling") are
-still in progress:
-
-- [ ] **Explicit planning step** — currently the model improvises its research
-      plan inline within a single prompt. Splitting this into its own
-      structured checklist (a distinct plan → act → observe cycle per item)
-      makes the reasoning inspectable and gives the loop a real termination
-      condition instead of relying on the model to just stop.
-- [ ] **Reflection / self-critique** — before finalizing an answer, have the
-      model check its own draft claims against the tool outputs it actually
-      collected, and loop back for more evidence if something's unsupported.
-- [ ] **Airflow orchestration** — wrap the agent loop in a DAG that watches a
-      ticker watchlist for new filings and triggers a fresh research run
-      automatically, storing results over time instead of running ad hoc.
-- [ ] **Citations in the final report** — trace each claim in the output back
-      to the specific tool call that supports it.
-
-## Known issues
-
-- `llm_interface.py`'s `if __name__ == "__main__"` guard is missing its
-  trailing colon and won't run until that's fixed.
-- The NewsAPI key in `data_layer/news.py` needs to move out of source (see
-  Setup above).
+- [x] **Explicit planning step** — the request is decomposed into a structured
+      `ResearchPlan` checklist that Python owns and drives, giving the loop a
+      real termination condition instead of relying on the model to stop.
+- [x] **Reflection / self-critique** — a separate verification call checks the
+      draft's claims against the collected evidence and loops back with feedback
+      when something is unsupported.
+- [ ] **Citations in the final report** — trace each claim in the output back to
+      the specific tool call that supports it.
+- [ ] **Airflow orchestration** — wrap the loop in a DAG that watches a ticker
+      watchlist for new filings and triggers a fresh research run automatically,
+      storing results over time instead of running ad hoc.

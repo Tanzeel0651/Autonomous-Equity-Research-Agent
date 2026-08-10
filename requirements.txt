@@ -3,3 +3,4 @@ pydantic
 requests
 yfinance
 newsapi-python
+python-dotenv

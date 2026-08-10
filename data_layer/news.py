@@ -1,4 +1,5 @@
 import os
+import os
 from newsapi import NewsApiClient
 from pydantic import BaseModel, Field
 from typing import List, Optional

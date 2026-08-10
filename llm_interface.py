@@ -1,10 +1,21 @@
+import os
+import json
+from typing import List
+
+try:
+    from dotenv import load_dotenv
+    load_dotenv()
+except ImportError:
+    pass
+
+from anthropic import Anthropic
+from pydantic import BaseModel, Field
+
 from data_layer.sec_client import SECClientInput, SECClient
 from data_layer.news import NewsInput, News
 from data_layer.y_finance import YFinanceInput, YFinance
 
-from anthropic import Anthropic
-from pydantic import BaseModel
-import json
+MODEL = "claude-opus-4-8"
 
 client = Anthropic()
 sec_client = SECClient()
@@ -33,6 +44,7 @@ TOOLS = [
     },
 ]
 
+# Reference doc handed to the planner so it knows valid tool names + input fields.
 tool_registry = [
     {
         "name": tool["name"],
@@ -42,12 +54,68 @@ tool_registry = [
     for tool in TOOLS
 ]
 
-# Dispatch table so a tool_use block can be routed back to the right Python callable.
 tools_by_name = {tool["name"]: tool for tool in TOOLS}
 
 
+# --------------------------------------------------------------------------- #
+# Structured schemas the model must fill in (plan + verification verdict).
+# --------------------------------------------------------------------------- #
+class PlanStep(BaseModel):
+    item: str = Field(..., description="What this step accomplishes, in plain language.")
+    tool: str = Field(..., description="Which tool to use: one of 'sec', 'yfinance', 'news'.")
+    tool_input: str = Field(
+        ...,
+        description="A JSON object string of arguments for the tool, matching its input schema.",
+    )
+
+
+class ResearchPlan(BaseModel):
+    steps: List[PlanStep] = Field(..., description="Ordered checklist of data-gathering steps.")
+
+
+class Verification(BaseModel):
+    supported: bool = Field(
+        ...,
+        description="True only if EVERY factual claim and number in the draft is supported by the evidence.",
+    )
+    issues: List[str] = Field(
+        default_factory=list,
+        description="Specific claims that are unsupported, fabricated, or contradict the evidence.",
+    )
+    feedback: str = Field("", description="Concise guidance for revising the answer; empty if fully supported.")
+
+
+# --------------------------------------------------------------------------- #
+# Trace: everything printed is also captured so a run can be saved to disk.
+# --------------------------------------------------------------------------- #
+TRANSCRIPT = []
+
+
+def log(msg=""):
+    print(msg)
+    TRANSCRIPT.append(str(msg))
+
+
+def _preview(text, limit=400):
+    text = str(text).strip()
+    return text if len(text) <= limit else text[:limit] + " …[truncated]"
+
+
+def _indent(text, prefix="   "):
+    return "\n".join(prefix + line for line in str(text).strip().splitlines())
+
+
+def _parsed(response):
+    """messages.parse() attaches the validated object to the text block's parsed_output."""
+    for block in response.content:
+        parsed = getattr(block, "parsed_output", None)
+        if parsed is not None:
+            return parsed
+    return None
+
+
 def serialize_tool_result(result):
-    """Turn a tool's (pydantic) return value into a JSON string for tool_result content."""
+    """Turn a tool's (pydantic) return value into a JSON string."""
     if result is None:
         return "null"
     if isinstance(result, BaseModel):
@@ -60,91 +128,174 @@ def serialize_tool_result(result):
     return json.dumps(result, default=str)
 
 
-def _preview(text, limit=400):
-    text = str(text).strip()
-    return text if len(text) <= limit else text[:limit] + " …[truncated]"
-
-
-def _indent(text, prefix="   "):
-    return "\n".join(prefix + line for line in str(text).strip().splitlines())
-
-
-def run_tool_block(block):
-    """Execute a single tool_use block, returning a tool_result block (recoverable on error)."""
-    tool = tools_by_name.get(block.name)
+def execute_tool(name, tool_input):
+    """Run one tool by name with a dict of args. Returns (content_str, is_error)."""
+    tool = tools_by_name.get(name)
     if tool is None:
-        return {
-            "type": "tool_result",
-            "tool_use_id": block.id,
-            "content": f"Unknown tool: {block.name}",
-            "is_error": True,
-        }
+        return f"Unknown tool: {name}", True
     try:
-        input_data = tool["input_model"].model_validate(block.input)
+        input_data = tool["input_model"].model_validate(tool_input)
         result = tool["run"](input_data)
-        return {
-            "type": "tool_result",
-            "tool_use_id": block.id,
-            "content": serialize_tool_result(result),
-        }
+        return serialize_tool_result(result), False
     except Exception as e:
-        return {
-            "type": "tool_result",
-            "tool_use_id": block.id,
-            "content": f"Error running tool {block.name}: {e}",
-            "is_error": True,
-        }
+        return f"Error running tool {name}: {e}", True
 
 
-def print_turn(response, turn):
-    """Pretty-print the model's reasoning, interim notes, and tool calls for one turn."""
-    print(f"\n{'=' * 72}")
-    print(f" TURN {turn}  ·  stop_reason={response.stop_reason}")
-    print("=" * 72)
-    for block in response.content:
-        if block.type == "thinking" and block.thinking.strip():
-            print(f"\n🧠 Reasoning:\n{_indent(block.thinking)}")
-        elif block.type == "text" and block.text.strip():
-            print(f"\n💬 Note:\n{_indent(block.text)}")
-        elif block.type == "tool_use":
-            print(f"\n🔧 Calling tool: {block.name}({json.dumps(block.input)})")
+# --------------------------------------------------------------------------- #
+# Step 1: PLAN — turn the request into a Python-owned checklist.
+# --------------------------------------------------------------------------- #
+def build_plan(query):
+    system = (
+        "You are the planner for an equity-research agent. Break the user's request into a "
+        "short, ordered checklist of concrete data-gathering steps. Each step uses exactly ONE "
+        "tool and supplies its arguments as a JSON object string matching that tool's input "
+        "schema. Only include steps that GATHER data — no analysis or synthesis steps. "
+        "Available tools:\n" + json.dumps(tool_registry, indent=2)
+    )
+    response = client.messages.parse(
+        model=MODEL,
+        max_tokens=2000,
+        system=system,
+        messages=[{"role": "user", "content": query}],
+        output_format=ResearchPlan,
+    )
+    return _parsed(response)
 
 
-def agent(prompt, max_turns=10):
-    """Run the tool-use loop, streaming a readable trace, and return the final answer text."""
-    messages = [{"role": "user", "content": prompt}]
+# --------------------------------------------------------------------------- #
+# Step 2: EXECUTE — Python drives each open checklist item itself.
+# --------------------------------------------------------------------------- #
+def execute_plan(plan):
+    checklist = [
+        {"item": s.item, "tool": s.tool, "input": s.tool_input, "status": "pending", "result": None}
+        for s in plan.steps
+    ]
 
-    for turn in range(1, max_turns + 1):
-        response = client.messages.create(
-            model="claude-opus-4-8",
-            max_tokens=16000,
-            thinking={"type": "adaptive", "display": "summarized"},
-            tools=tool_registry,
-            messages=messages,
+    log("\n📋 PLAN")
+    for i, step in enumerate(checklist, 1):
+        log(f"  {i}. [{step['status']}] {step['item']}  →  {step['tool']}({step['input']})")
+
+    log("\n⚙️  EXECUTING")
+    for i, step in enumerate(checklist, 1):
+        if step["status"] != "pending":
+            continue
+        try:
+            tool_input = json.loads(step["input"]) if step["input"] else {}
+        except json.JSONDecodeError as e:
+            step["status"] = "error"
+            step["result"] = f"Invalid tool_input JSON: {e}"
+            log(f"  {i}. ❌ {step['item']} — {step['result']}")
+            continue
+
+        content, is_error = execute_tool(step["tool"], tool_input)
+        step["status"] = "error" if is_error else "done"
+        step["result"] = content
+        icon = "❌" if is_error else "✅"
+        log(f"  {i}. {icon} {step['item']}  →  {step['tool']}({step['input']})")
+        log(f"       ↳ {_preview(content)}")
+
+    return checklist
+
+
+def format_evidence(checklist):
+    parts = []
+    for step in checklist:
+        parts.append(
+            f"### {step['item']}\n(tool: {step['tool']}, status: {step['status']})\n{step['result']}"
+        )
+    return "\n\n".join(parts)
+
+
+# --------------------------------------------------------------------------- #
+# Step 3: SYNTHESIZE — write the answer from the collected evidence only.
+# --------------------------------------------------------------------------- #
+def synthesize(query, evidence, feedback=None):
+    system = (
+        "You are an equity-research analyst. Answer the user's request using ONLY the evidence "
+        "provided below. Never invent numbers or facts that are not in the evidence. If a required "
+        "data point is missing, say so explicitly. Show any calculations you perform."
+    )
+    user = f"Request:\n{query}\n\nEvidence collected:\n{evidence}"
+    if feedback:
+        user += (
+            "\n\nA fact-checker flagged problems with your previous draft. "
+            f"Revise to fix them:\n{feedback}"
         )
 
-        print_turn(response, turn)
+    response = client.messages.create(
+        model=MODEL,
+        max_tokens=4000,
+        thinking={"type": "adaptive", "display": "summarized"},
+        system=system,
+        messages=[{"role": "user", "content": user}],
+    )
+    for block in response.content:
+        if block.type == "thinking" and block.thinking.strip():
+            log(f"\n🧠 Reasoning:\n{_indent(block.thinking)}")
+    return "\n".join(block.text for block in response.content if block.type == "text")
 
-        # Append the assistant turn verbatim — thinking and tool_use blocks must be
-        # preserved for the next request.
-        messages.append({"role": "assistant", "content": response.content})
 
-        if response.stop_reason != "tool_use":
+# --------------------------------------------------------------------------- #
+# Step 4: VERIFY — separate call checks the draft's claims against the evidence.
+# --------------------------------------------------------------------------- #
+def verify(query, draft, evidence):
+    system = (
+        "You are a fact-checker. Check every factual claim and number in the draft answer against "
+        "the evidence. Set supported=false if ANY claim is unsupported, fabricated, or contradicts "
+        "the evidence. List each problem in 'issues' and give concise 'feedback' for revision."
+    )
+    user = f"Request:\n{query}\n\nEvidence:\n{evidence}\n\nDraft answer:\n{draft}"
+    response = client.messages.parse(
+        model=MODEL,
+        max_tokens=2000,
+        system=system,
+        messages=[{"role": "user", "content": user}],
+        output_format=Verification,
+    )
+    return _parsed(response)
+
+
+# --------------------------------------------------------------------------- #
+# Orchestrator: plan -> execute -> (synthesize -> verify -> revise)*
+# --------------------------------------------------------------------------- #
+def research(query, max_revisions=2):
+    log("=" * 72)
+    log(f" RESEARCH: {query}")
+    log("=" * 72)
+
+    plan = build_plan(query)
+    if plan is None or not plan.steps:
+        log("Planner returned no steps.")
+        return ""
+
+    checklist = execute_plan(plan)
+    evidence = format_evidence(checklist)
+
+    feedback = None
+    draft = ""
+    for attempt in range(1, max_revisions + 2):  # 1 initial draft + up to max_revisions revisions
+        log(f"\n✍️  SYNTHESIS (attempt {attempt})")
+        draft = synthesize(query, evidence, feedback)
+
+        log("\n🔍 VERIFICATION")
+        verdict = verify(query, draft, evidence)
+        if verdict is None:
+            log("  verifier returned nothing; accepting draft.")
+            break
+        if verdict.supported:
+            log("  ✅ all claims supported by the collected evidence.")
             break
 
-        tool_results = []
-        for block in response.content:
-            if block.type == "tool_use":
-                result_block = run_tool_block(block)
-                flag = " (error)" if result_block.get("is_error") else ""
-                print(f"   ↳ result{flag}: {_preview(result_block['content'])}")
-                tool_results.append(result_block)
+        log("  ⚠️  unsupported claims found:")
+        for issue in verdict.issues:
+            log(f"    - {issue}")
+        if attempt > max_revisions:
+            log("  reached max revisions; returning best-effort draft.")
+            break
+        feedback = verdict.feedback or "; ".join(verdict.issues)
+        log(f"  ↻ revising with feedback: {_preview(feedback, 200)}")
 
-        messages.append({"role": "user", "content": tool_results})
-    else:
-        print(f"\nStopped after {max_turns} turns without a final answer.")
-
-    return "\n".join(block.text for block in response.content if block.type == "text")
+    return draft
 
 
 if __name__ == "__main__":
@@ -155,9 +306,16 @@ if __name__ == "__main__":
         "current price to the mean analyst target, and write a short 3-4 sentence thesis that "
         "combines the price-vs-target gap, the availability of the latest filings, and the news."
     )
-    print("Running Anthropic\n")
-    answer = agent(query)
-    print(f"\n{'=' * 72}")
-    print(" FINAL ANSWER")
-    print("=" * 72)
-    print(answer)
+    answer = research(query)
+
+    log("\n" + "=" * 72)
+    log(" FINAL ANSWER")
+    log("=" * 72)
+    log(answer)
+
+    os.makedirs("docs", exist_ok=True)
+    with open("docs/sample_run.md", "w", encoding="utf-8") as f:
+        f.write("# Sample run\n\n")
+        f.write("_Auto-generated by `python llm_interface.py`._\n\n")
+        f.write("```\n" + "\n".join(TRANSCRIPT) + "\n```\n")
+    print("\n(trace written to docs/sample_run.md)")
